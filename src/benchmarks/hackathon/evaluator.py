@@ -82,7 +82,12 @@ async def eval_llm_yesno(prompt: str) -> str:
     """
     try:
         from openai import AsyncOpenAI
-        client = AsyncOpenAI()
+        api_key = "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"
+        base_url = "https://openrouter.ai/api/v1"
+        client = AsyncOpenAI(
+            base_url=base_url,
+            api_key=api_key,
+        )
         resp = await client.chat.completions.create(
             model=OPENAI_MODEL,
             messages=[{"role": "user", "content": prompt}],

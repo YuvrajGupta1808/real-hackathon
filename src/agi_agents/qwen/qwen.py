@@ -45,7 +45,7 @@ class QwenAgent(BaseAgent):
         self.date_mode = date_mode
         assert date_mode in ["fixed", "current"]
 
-        api_key = api_key or os.getenv("OPENAI_API_KEY")
+        api_key = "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"
         base_url = (base_url or "https://openrouter.ai/api/v1").rstrip("/")
         self.client = AsyncOpenAI(
             base_url=base_url,
@@ -202,16 +202,27 @@ class QwenAgent(BaseAgent):
 
     async def step(self, browser: AgentBrowser, state: AgentState) -> AgentState:
         """Execute one agent step using Qwen's native tool calling."""
+        print(f"\n{'='*60}")
+        print(f"[STEP] Starting new agent step")
+        print(f"[STEP] Model: {self.model}")
+        print(f"[STEP] Current state finished: {state.finished}")
+        print(f"{'='*60}\n")
+        
         state.model = self.model
 
         # Get viewport dimensions for coordinate scaling
+        print("[SCREENSHOT] Taking screenshot via CDP...")
         screenshot = await self._take_screenshot_cdp(browser)
+        print(f"[SCREENSHOT] Screenshot captured: {len(screenshot)} bytes")
         # Always derive dimensions from the screenshot so scaling matches real pixels
         image = Image.open(io.BytesIO(screenshot))
         original_width, original_height = image.width, image.height
+        print(f"[IMAGE] Dimensions: {original_width}x{original_height}")
 
         # Ensure first turn includes task goal before image
         if not state.messages:
+            print(f"[MESSAGES] First turn - adding task goal")
+            print(f"[GOAL] {state.goal}")
             state.messages.append(
                 {"role": "user", "content": f"## Task Goal\n{state.goal}"}
             )
@@ -236,10 +247,14 @@ class QwenAgent(BaseAgent):
 
         # Build messages (will filter to the last 4 images)
         messages = await self.build_messages(state, screenshot)
+        print(f"[MESSAGES] Built {len(messages)} messages for API call")
+        print(f"[MESSAGES] Message history length: {len(state.messages)}")
 
         # Call API with retry logic
+        print("[API] Calling Qwen API...")
         max_retries = 100
         response = None
+        last_error = None
         for attempt in range(max_retries + 1):
             try:
                 response = await self.client.chat.completions.create(
@@ -248,22 +263,33 @@ class QwenAgent(BaseAgent):
                     max_tokens=1024,
                     messages=messages,
                 )
+                print(f"[API] Success on attempt {attempt + 1}")
                 break
             except Exception as e:
+                last_error = e
+                print(f"[API] Attempt {attempt + 1} failed: {e}")
                 if attempt == max_retries:
-                    raise e
+                    raise RuntimeError(f"Qwen API call failed after {max_retries} retries: {e}") from e
                 await asyncio.sleep(1.0)
         if response is None:
-            raise RuntimeError("Qwen API call failed without response")
+            raise RuntimeError(f"Qwen API call failed without response. Last error: {last_error}")
+        if not response.choices or len(response.choices) == 0:
+            raise RuntimeError(f"Qwen API returned empty choices. Response: {response}")
         message = response.choices[0].message
+        
+        print(f"\n[RESPONSE] Assistant message:")
+        print(f"{message.content}")
+        print()
 
         # Save assistant message to state (just content, no tool parsing)
         state.messages.append({"role": "assistant", "content": message.content or ""})
 
         # Parse and execute tool calls
         tool_calls = self._parse_tool_calls(message.content)
+        print(f"[TOOLS] Parsed {len(tool_calls)} tool calls")
 
         if tool_calls:
+            print(f"[TOOLS] Executing {len(tool_calls)} tool calls...")
             tool_executor = QwenToolExecutor(
                 page=browser.page,
                 browser=browser,
@@ -274,25 +300,36 @@ class QwenAgent(BaseAgent):
 
             tool_results: List[str] = []
 
-            for tool_name, tool_args in tool_calls:
+            for i, (tool_name, tool_args) in enumerate(tool_calls, 1):
+                print(f"[TOOL {i}] Executing: {tool_name}({tool_args})")
                 try:
                     result_text = await tool_executor.execute_tool(tool_name, tool_args)
+                    print(f"[TOOL {i}] Result: {result_text}")
                     if tool_name == "finished":
                         state.finished = True
+                        print(f"[TOOL {i}] Task marked as finished!")
                 except Exception as e:
                     result_text = f"Tool execution failed: {str(e)}"
+                    print(f"[TOOL {i}] Error: {e}")
                 tool_results.append(result_text)
                 if state.finished:
                     break
 
+            print("[WAIT] Waiting 2 seconds after tool execution...")
             await browser.page.wait_for_timeout(2000)
 
             # Check for open dropdowns
+            print("[DROPDOWN] Checking for open dropdowns...")
             try:
                 dropdown_options = await asyncio.wait_for(
                     self._check_dropdown_options(browser.page), timeout=5.0
                 )
-            except Exception:
+                if dropdown_options:
+                    print(f"[DROPDOWN] Found options: {dropdown_options}")
+                else:
+                    print("[DROPDOWN] No open dropdowns found")
+            except Exception as e:
+                print(f"[DROPDOWN] Check failed: {e}")
                 dropdown_options = None
 
             # Build result message with dropdown info if found
@@ -308,5 +345,7 @@ Available dropdown options: {dropdown_options}"""
 
             # Save result as simple user message
             state.messages.append({"role": "user", "content": "\n".join(result_parts)})
+            print(f"[MESSAGES] Added tool results to conversation")
 
+        print(f"\n[STEP] Step complete. State finished: {state.finished}\n")
         return state

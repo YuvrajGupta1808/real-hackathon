@@ -12,7 +12,7 @@ async def main():
         tasks=[
             "src/benchmarks/hackathon/tasks/*"
         ],
-        parallel=60,
+        parallel=5,
         sample_count=1,
         max_steps=60,
         headless=True,
